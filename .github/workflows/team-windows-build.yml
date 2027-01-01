@@ -16,13 +16,19 @@ jobs:
   windows:
     if: github.repository != 'tangency-labs/solidcraft'
     runs-on: windows-latest
-    timeout-minutes: 180
+    # A cold build of the app takes over two hours on this runner.
+    timeout-minutes: 300
+    env:
+      # WindCAD ships no .pdb, so don't spend build time on debug info.
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-on-failure: true
       - name: Install WiX
         run: dotnet tool install --global wix --version 5.0.2
       - name: Build WindCAD, with Git inside
