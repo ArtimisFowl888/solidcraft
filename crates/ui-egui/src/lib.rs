@@ -380,6 +380,8 @@ mod new_linked;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
 pub mod network_prompt;
+mod team_git;
+mod team_sync;
 mod notice_host;
 pub mod op_auto;
 pub mod opacity_menu;
@@ -1441,6 +1443,7 @@ pub struct SolveApp {
     pub writable_check: Option<std::sync::mpsc::Receiver<Vec<String>>>,
     /// A Save waiting for "the file changed on disk" to be answered.
     pub disk_prompt: bool,
+    team: team_sync::State,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
     /// The servers an action needs are being looked up, before the question about them.
@@ -1989,6 +1992,7 @@ impl SolveApp {
             lock_prompts: Vec::new(),
             writable_check: None,
             disk_prompt: false,
+            team: Default::default(),
             network_prompt: None,
             #[cfg(not(target_arch = "wasm32"))]
             network_look: Default::default(),
@@ -7239,6 +7243,7 @@ impl SolveApp {
             ctx.request_repaint_after(delay);
         }
         open_elsewhere::tick(self, ctx);
+        team_sync::tick(self, ctx);
         open_elsewhere::recheck_on_focus(self, ctx);
         update::tick(self, ctx);
         #[cfg(feature = "usage-stats")]
@@ -7775,6 +7780,7 @@ impl SolveApp {
         open_meshing::show(self, ui.ctx());
         documents::prompt(self, ui.ctx());
         open_elsewhere::show(self, ui.ctx());
+        team_sync::show(self, ui.ctx());
         network_prompt::show(self, ui.ctx());
         forms_prototype::repair_prompt(self, ui.ctx());
         link_folders_prompt::show(self, ui.ctx());

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "team.address_hint": "Repository address",
+    "team.choose_folder": "Choose folder",
+    "team.connect": "Connect to a team repository…",
+    "team.connect_detail": "Paste the repository's address, then choose where to keep your copy.",
+    "team.connect_title": "Connect to a team repository",
+    "team.connected": "Connected. Open designs from {folder}",
+    "team.copies": "Their version keeps the name. Yours was saved as:\n{files}",
+    "team.copies_title": "Someone else changed the same files",
+    "team.failed": "Team sync failed: {error}",
+    "team.get": "Get latest designs",
+    "team.got": "Up to date. Files updated: {count}",
+    "team.menu": "Team",
+    "team.message_hint": "What did you change?",
+    "team.ok": "OK",
+    "team.no_folder": "Open a design from your team folder first, or connect to a team repository",
+    "team.save_first": "Save your open team designs first",
+    "team.share": "Share my changes…",
+    "team.share_action": "Share",
+    "team.share_title": "Share my changes",
+    "team.shared": "Your changes were shared. Files updated from the team: {count}",
+    "team.stopped": "the background work stopped unexpectedly",
+    "team.working": "Syncing with the team…"
+  }
+}

@@ -826,6 +826,9 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     if app.services.browser_files.is_some() {
         rows.push(row("browser_files", tr!(app, "file_menu.browser_files"), "", "open", true));
     }
+    if !cfg!(target_arch = "wasm32") {
+        rows.push(crate::team_sync::menu(app));
+    }
     rows.push(Item::sep());
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
     let key = |id: &str| crate::keymap::display_for(app, id).unwrap_or_default();
@@ -995,6 +998,9 @@ const PLUGIN_EXPORT: &str = "plugin_export:";
 
 /// Runs the File menu's row `id` ([`file_rows`]).
 pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
+    if crate::team_sync::run(app, id) {
+        return;
+    }
     if id == "plugins.preferences" {
         crate::prefs::open_at(app, crate::prefs::PAGE_PLUGINS);
         return;
