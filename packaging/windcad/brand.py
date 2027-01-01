@@ -19,6 +19,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 OLD, NEW = "SolidCraft", "WindCAD"
 # Messages that mean the SolidCraft project itself (its Discord and donation links).
 KEEP = ("links.",)
+# Their short English labels say whose Discord and donations they are.
+LINKS = {
+    "links.kofi_button": "Donate to SolidCraft",
+    "links.kofi_label": "Support SolidCraft on Ko-fi",
+    "links.kofi_name": "Donate to SolidCraft on Ko-fi",
+    "links.discord_label": "Join the SolidCraft Discord",
+    "links.discord_menu": "Join the SolidCraft Discord…",
+    "links.discord_name": "Join the SolidCraft Discord",
+}
 DESCRIPTION = "Open-source parametric 3D CAD in Rust. Licensed MIT OR Apache-2.0."
 
 
@@ -109,6 +118,31 @@ def own_releases_only():
     edit("apps/solidcraft/Cargo.toml", '"profile", "usage-stats", ', '"profile", ')
 
 
+def label_links():
+    for catalogue in ("assets/locales/en.json", "assets/locales/en-GB.json"):
+        file = ROOT / catalogue
+        messages = json.loads(file.read_bytes().decode("utf-8"))
+        if catalogue.endswith("/en.json"):
+            missing = [key for key in LINKS if key not in messages]
+            if missing:
+                sys.exit(f"brand.py: {catalogue}: no {missing}. Update LINKS.")
+        messages.update({key: text for key, text in LINKS.items() if key in messages})
+        file.write_bytes((json.dumps(messages, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+
+
+def no_bug_reports():
+    """Problems in this build must not reach SolidCraft's maintainers, so it files no reports."""
+    # The same switch an organisation's AllowProblemReports=0 policy throws, for every way in.
+    edit(
+        "crates/ui-egui/src/policy.rs",
+        "self.mandatory.allowed.get(feature) != Some(&false)\n",
+        'feature != "problem_reports" && self.mandatory.allowed.get(feature) != Some(&false)\n',
+    )
+    # And no button in the title bar or entry in the Help menu.
+    edit("crates/ui-kit/src/app_bar_layout.rs", 'slots.push(Item::new("report", Zone::End, &report, 40));', "let _ = report;")
+    edit("crates/ui-egui/src/help.rs", '"updates" => !crate::update::STORE_BUILD,\n', '"updates" => !crate::update::STORE_BUILD,\n        "report" => false,\n')
+
+
 def rust_points(points):
     return ", ".join(f"({x:.1f}, {y:.1f})" for x, y in points)
 
@@ -159,6 +193,8 @@ def main():
     rename_code()
     rename_looked_up(looked_up)
     own_releases_only()
+    no_bug_reports()
+    label_links()
     swap_icon()
     print(f"WindCAD branding applied ({len(looked_up)} messages are also looked up by their text).")
 
