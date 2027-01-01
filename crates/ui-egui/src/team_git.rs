@@ -1,4 +1,4 @@
-//! Running the system's `git` for [`crate::team_sync`]: a shared folder of designs kept in a Git
+//! Running `git` (the copy installed beside the app, or else the one on the PATH) for [`crate::team_sync`]: a shared folder of designs kept in a Git
 //! repository. Nothing here touches the window, so each step can be tested on its own.
 //!
 //! Design files are binary, so two people's changes to one design are never merged. The shared
@@ -22,8 +22,18 @@ pub struct Outcome {
     pub shared: bool,
 }
 
+/// The Git to run: the copy the Windows installer puts in the app's `git` folder, so that a PC
+/// needs nothing else, and otherwise the `git` on the PATH.
+fn program() -> PathBuf {
+    let bundled = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("git").join("cmd").join("git.exe")));
+    match bundled {
+        Some(git) if cfg!(windows) && git.is_file() => git,
+        _ => PathBuf::from("git"),
+    }
+}
+
 fn command(dir: Option<&Path>, args: &[&str]) -> Command {
-    let mut command = Command::new("git");
+    let mut command = Command::new(program());
     if let Some(dir) = dir {
         command.arg("-C").arg(dir);
     }
@@ -46,7 +56,7 @@ fn command(dir: Option<&Path>, args: &[&str]) -> Command {
 /// Run git and return what it printed, or what it said went wrong.
 fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let out = command(dir, args).output().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "Git is not installed on this computer".to_owned(),
+        std::io::ErrorKind::NotFound => "Git was not found. Reinstall WindCAD, or install Git".to_owned(),
         _ => format!("could not run git: {e}"),
     })?;
     if out.status.success() {
@@ -83,7 +93,8 @@ pub fn connect(address: &str, parent: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} already exists", into.display()));
     }
     let into_text = into.to_str().ok_or("the folder's name is not valid text")?;
-    git(Some(parent), &["clone", "--", address, into_text])?;
+    // Keep files byte for byte: Git for Windows would otherwise rewrite line endings.
+    git(Some(parent), &["clone", "-c", "core.autocrlf=false", "--", address, into_text])?;
     keep_out(&into)?;
     Ok(into)
 }
@@ -114,7 +125,7 @@ fn keep_out(root: &Path) -> Result<(), String> {
 fn user() -> String {
     let name = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
     let name: String = name.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')).collect();
-    if name.is_empty() { "SolidCraft".to_owned() } else { name }
+    if name.is_empty() { "WindCAD".to_owned() } else { name }
 }
 
 /// Git with a name to commit under.

@@ -1,8 +1,11 @@
-# This fork's own Windows build, with File > Team. Run it from the Actions tab, or push to main.
+# This fork's own Windows build: WindCAD, with File > Team and its own Git. It builds pull requests
+# and main, and can be run from the Actions tab. Download the installer from the run's artifacts.
 name: Team Windows build
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
 
@@ -20,11 +23,16 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: Build the portable app
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Build WindCAD, with Git inside
         shell: pwsh
-        run: ./packaging/windows/package.ps1 -Arch x64 -PortableOnly
+        run: ./packaging/windcad/build.ps1
+      - name: Install it, test its Git, and uninstall
+        shell: pwsh
+        run: ./packaging/windcad/test-install.ps1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: solidcraft-team-windows
-          path: dist/release/*-portable.zip
+          name: windcad-windows
+          path: dist/windcad/*
           if-no-files-found: error
