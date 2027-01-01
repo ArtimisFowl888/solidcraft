@@ -16,12 +16,24 @@ pub struct State {
     running: Option<Running>,
     /// The folder last connected or synced, used when no open design is in one.
     folder: Option<PathBuf>,
+    /// The window, which finished work wakes.
+    window: Option<egui::Context>,
 }
 
 /// A dialog waiting for its answer.
 pub(crate) enum Dialog {
-    Share { folder: PathBuf, message: String },
-    Connect { address: String },
+    Share {
+        folder: PathBuf,
+        message: String,
+    },
+    Connect {
+        address: String,
+    },
+    /// Someone else changed the same files: where this computer's versions went. A dialog, since
+    /// reloading the design writes its own status message.
+    Copies {
+        files: String,
+    },
 }
 
 enum Running {
@@ -102,7 +114,7 @@ fn spawn<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> Result<T
 }
 
 fn start_sync(app: &mut SolveApp, folder: PathBuf, message: Option<String>) {
-    let Some(ctx) = app.notice_frame.ctx.clone() else { return };
+    let Some(ctx) = app.team.window.clone() else { return };
     app.set_status_sticky(tr!("team.working"));
     let at = folder.clone();
     let done = spawn(&ctx, move || team_git::sync(&at, message.as_deref()));
@@ -110,7 +122,10 @@ fn start_sync(app: &mut SolveApp, folder: PathBuf, message: Option<String>) {
 }
 
 /// Take up finished work.
-pub(crate) fn tick(app: &mut SolveApp) {
+pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.team.window.is_none() {
+        app.team.window = Some(ctx.clone());
+    }
     let Some(running) = app.team.running.take() else { return };
     let gone = || Err(tr!("team.stopped").to_owned());
     match running {
@@ -154,13 +169,11 @@ fn synced(app: &mut SolveApp, folder: PathBuf, result: Result<Outcome, String>) 
         crate::documents::revert(app);
     }
     let count = outcome.updated.len().to_string();
-    let message = if !outcome.copies.is_empty() {
-        tr!("team.copies", files = &outcome.copies.join(", "))
-    } else if outcome.shared {
-        tr!("team.shared", count = &count)
-    } else {
-        tr!("team.got", count = &count)
-    };
+    if !outcome.copies.is_empty() {
+        app.team.dialog = Some(Dialog::Copies { files: outcome.copies.join("\n") });
+        return;
+    }
+    let message = if outcome.shared { tr!("team.shared", count = &count) } else { tr!("team.got", count = &count) };
     app.set_localized_status(message, false);
 }
 
@@ -175,15 +188,21 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Dialog::Connect { address } => {
             (tr!("team.connect_title"), tr!("team.choose_folder"), tr!("team.connect_detail").to_owned(), !address.trim().is_empty())
         }
+        Dialog::Copies { files } => (tr!("team.copies_title"), tr!("team.ok"), tr!("team.copies", files = files), true),
     };
-    let (closed, action) =
-        ui_kit::Confirm::new(egui::Id::unique("sc_team_dialog"), "help", title).actions(ok, tr!("ui.cancel"), None).show(ctx, valid, |ui| {
-            ui_kit::text(ui, &detail, ui_kit::Text::Report("team_dialog", false));
-            match &mut dialog {
-                Dialog::Share { message, .. } => ui_kit::text_field(ui, message, tr!("team.message_hint")),
-                Dialog::Connect { address } => ui_kit::text_field(ui, address, tr!("team.address_hint")),
-            };
-        });
+    let back = if matches!(dialog, Dialog::Copies { .. }) { "" } else { tr!("ui.cancel") };
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_team_dialog"), "help", title).actions(ok, back, None).show(ctx, valid, |ui| {
+        ui_kit::text(ui, &detail, ui_kit::Text::Report("team_dialog", false));
+        match &mut dialog {
+            Dialog::Share { message, .. } => {
+                ui_kit::text_field(ui, message, tr!("team.message_hint"));
+            }
+            Dialog::Connect { address } => {
+                ui_kit::text_field(ui, address, tr!("team.address_hint"));
+            }
+            Dialog::Copies { .. } => {}
+        }
+    });
     let cancel = closed || action == ui_kit::Action::Cancel || ctx.input(|x| x.key_pressed(egui::Key::Escape));
     if cancel {
         app.esc_handled = true;
@@ -194,9 +213,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     match dialog {
+        Dialog::Copies { .. } => {}
         Dialog::Share { folder, message } => start_sync(app, folder, Some(message.trim().to_owned())),
         Dialog::Connect { address } => app.pick_folder("", move |app, parent| {
-            let (Some(parent), Some(ctx)) = (parent, app.notice_frame.ctx.clone()) else { return };
+            let (Some(parent), Some(ctx)) = (parent, app.team.window.clone()) else { return };
             app.set_status_sticky(tr!("team.working"));
             app.team.running = Some(Running::Connect(spawn(&ctx, move || team_git::connect(&address, Path::new(&parent)))));
         }),
