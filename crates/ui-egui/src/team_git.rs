@@ -1,0 +1,321 @@
+//! Running the system's `git` for [`crate::team_sync`]: a shared folder of designs kept in a Git
+//! repository. Nothing here touches the window, so each step can be tested on its own.
+//!
+//! Design files are binary, so two people's changes to one design are never merged. The shared
+//! version keeps the file's name and this computer's version is kept beside it as a copy.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Files the app writes beside a design that must never be shared: open-design lock files,
+/// backups and the temporary files of a save.
+const NEVER_SHARED: [&str; 3] = [".~*.lock", "*.bak", ".*.tmp"];
+
+/// What a sync changed, as paths relative to the shared folder.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Files that arrived or changed from the team's version.
+    pub updated: Vec<String>,
+    /// Copies holding this computer's version of a file someone else also changed.
+    pub copies: Vec<String>,
+    /// Whether this computer's changes were sent.
+    pub shared: bool,
+}
+
+fn command(dir: Option<&Path>, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    if let Some(dir) = dir {
+        command.arg("-C").arg(dir);
+    }
+    command
+        .args(args)
+        // No console to ask on: a credential helper with its own window still works.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // `ext::` and other remote helpers run programs; a typed address must not.
+        .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:file")
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// Run git and return what it printed, or what it said went wrong.
+fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    let out = command(dir, args).output().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "Git is not installed on this computer".to_owned(),
+        _ => format!("could not run git: {e}"),
+    })?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    let said = if said.trim().is_empty() { String::from_utf8_lossy(&out.stdout) } else { said };
+    Err(said.trim().to_owned())
+}
+
+/// The names in a `-z` listing.
+fn names(listing: &str) -> Vec<String> {
+    listing.split('\0').filter(|n| !n.is_empty()).map(str::to_owned).collect()
+}
+
+/// The shared folder holding `path` (a file or a folder), when it is in a Git repository.
+pub fn root_of(path: &Path) -> Option<PathBuf> {
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    let root = git(Some(dir), &["rev-parse", "--show-toplevel"]).ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| PathBuf::from(root))
+}
+
+/// Copy the repository at `address` into a new folder inside `parent`, and return that folder.
+pub fn connect(address: &str, parent: &Path) -> Result<PathBuf, String> {
+    let address = address.trim();
+    let name = address.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or_default();
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    if name.is_empty() || name.starts_with('.') {
+        return Err("that address does not end in a folder name".to_owned());
+    }
+    let into = parent.join(name);
+    if into.exists() {
+        return Err(format!("{} already exists", into.display()));
+    }
+    let into_text = into.to_str().ok_or("the folder's name is not valid text")?;
+    git(Some(parent), &["clone", "--", address, into_text])?;
+    keep_out(&into)?;
+    Ok(into)
+}
+
+/// List [`NEVER_SHARED`] in the repository's own exclude file, which is not itself shared.
+fn keep_out(root: &Path) -> Result<(), String> {
+    let path = git(Some(root), &["rev-parse", "--git-path", "info/exclude"])?;
+    let path = root.join(path.trim());
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let missing: Vec<&str> = NEVER_SHARED.iter().copied().filter(|p| !text.lines().any(|l| l == *p)).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for pattern in missing {
+        text.push_str(pattern);
+        text.push('\n');
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+/// This computer's user name, for commits where Git has none configured, and for copy names.
+fn user() -> String {
+    let name = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
+    let name: String = name.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')).collect();
+    if name.is_empty() { "SolidCraft".to_owned() } else { name }
+}
+
+/// Git with a name to commit under.
+fn committing(root: &Path, args: &[&str]) -> Result<String, String> {
+    let has = |key| git(Some(root), &["config", key]).is_ok_and(|v| !v.trim().is_empty());
+    let name = format!("user.name={}", user());
+    let email = format!("user.email={}@localhost", user().replace(' ', "."));
+    let mut all = Vec::new();
+    if !has("user.name") {
+        all.extend(["-c", name.as_str()]);
+    }
+    if !has("user.email") {
+        all.extend(["-c", email.as_str()]);
+    }
+    all.extend_from_slice(args);
+    git(Some(root), &all)
+}
+
+/// Bring the team's changes into the folder; with a `message`, also save this computer's changes
+/// under it and send them.
+pub fn sync(root: &Path, message: Option<&str>) -> Result<Outcome, String> {
+    if git(Some(root), &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        return Err("a merge was left unfinished in this folder; ask IT to finish or cancel it".to_owned());
+    }
+    let branch = git(Some(root), &["symbolic-ref", "--short", "HEAD"]).map_err(|_| "no branch is checked out".to_owned())?;
+    let branch = branch.trim();
+    let theirs = format!("refs/remotes/origin/{branch}");
+    keep_out(root)?;
+    let mut outcome = Outcome::default();
+    if let Some(message) = message {
+        git(Some(root), &["add", "-A"])?;
+        if !git(Some(root), &["diff", "--cached", "--name-only"])?.trim().is_empty() {
+            committing(root, &["commit", "-q", "-m", message])?;
+        }
+    }
+    // Someone else may send between our fetch and our push, so try again a few times.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        git(Some(root), &["fetch", "-q", "origin"])?;
+        if git(Some(root), &["rev-parse", "-q", "--verify", &theirs]).is_ok() {
+            merge(root, &theirs, &mut outcome)?;
+        }
+        // An empty shared repository with nothing here either has nothing to send.
+        if message.is_none() || git(Some(root), &["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+            return Ok(outcome);
+        }
+        match git(Some(root), &["push", "-q", "-u", "origin", branch]) {
+            Ok(_) => {
+                outcome.shared = true;
+                return Ok(outcome);
+            }
+            Err(e) if tries >= 3 => return Err(e),
+            Err(_) => {}
+        }
+    }
+}
+
+/// Merge `theirs` into the checked-out branch, keeping both versions of a file changed twice.
+fn merge(root: &Path, theirs: &str, outcome: &mut Outcome) -> Result<(), String> {
+    let before = git(Some(root), &["rev-parse", "-q", "--verify", "HEAD"]).ok();
+    let merged = committing(root, &["merge", "-q", "--no-edit", theirs]);
+    if let Err(error) = merged {
+        if git(Some(root), &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err() {
+            return Err(error);
+        }
+        if let Err(e) = keep_both(root, outcome).and_then(|()| committing(root, &["commit", "-q", "--no-edit"]).map(drop)) {
+            let _ = git(Some(root), &["merge", "--abort"]);
+            return Err(e);
+        }
+    }
+    let changed = match &before {
+        Some(before) => git(Some(root), &["diff", "--name-only", "-z", "--diff-filter=AMR", before.trim(), "HEAD"])?,
+        None => git(Some(root), &["ls-files", "-z"])?,
+    };
+    for name in names(&changed) {
+        if !outcome.updated.contains(&name) && !outcome.copies.contains(&name) {
+            outcome.updated.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// Settle every conflict: the team's version keeps the name, ours is kept as a copy. A file one
+/// side deleted and the other changed is kept.
+fn keep_both(root: &Path, outcome: &mut Outcome) -> Result<(), String> {
+    for name in names(&git(Some(root), &["diff", "--name-only", "-z", "--diff-filter=U"])?) {
+        // A file name must not be read as a pattern.
+        let spec = format!(":(literal){name}");
+        let stages = git(Some(root), &["ls-files", "-u", "-z", "--", &spec])?;
+        let has = |stage: &str| names(&stages).iter().any(|l| l.split('\t').next().is_some_and(|m| m.ends_with(stage)));
+        match (has(" 2"), has(" 3")) {
+            (true, true) => {
+                git(Some(root), &["checkout", "--ours", "--", &spec])?;
+                let copy = copy_name(root, &name, &user());
+                std::fs::copy(root.join(&name), root.join(&copy)).map_err(|e| e.to_string())?;
+                git(Some(root), &["checkout", "--theirs", "--", &spec])?;
+                git(Some(root), &["add", "--", &spec, &format!(":(literal){copy}")])?;
+                outcome.copies.push(copy);
+                outcome.updated.push(name);
+            }
+            (ours, theirs) => {
+                if ours {
+                    git(Some(root), &["add", "--", &spec])?;
+                } else if theirs {
+                    git(Some(root), &["checkout", "--theirs", "--", &spec])?;
+                    git(Some(root), &["add", "--", &spec])?;
+                } else {
+                    git(Some(root), &["rm", "-q", "--cached", "--", &spec])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A free name beside `name` for `who`'s copy: `parts/arm.sc` → `parts/arm (who's copy).sc`.
+fn copy_name(root: &Path, name: &str, who: &str) -> String {
+    let (folder, file) = name.rsplit_once('/').map_or(("", name), |(d, f)| (d, f));
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (file, String::new()),
+    };
+    let folder = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+    let mut copy = format!("{folder}{stem} ({who}'s copy){ext}");
+    let mut number = 2_u32;
+    while root.join(&copy).exists() {
+        copy = format!("{folder}{stem} ({who}'s copy {number}){ext}");
+        number = number.saturating_add(1);
+    }
+    copy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shared repository and two people's folders, under a temporary folder of their own.
+    fn team(test: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("solidcraft-team-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ann, ben) = (base.join("ann"), base.join("ben"));
+        std::fs::create_dir_all(&ann).unwrap();
+        std::fs::create_dir_all(&ben).unwrap();
+        git(Some(&base), &["init", "-q", "--bare", "-b", "main", "cad.git"]).unwrap();
+        let address = base.join("cad.git").to_string_lossy().into_owned();
+        let ann = connect(&address, &ann).unwrap();
+        let ben = connect(&address, &ben).unwrap();
+        (base, ann, ben)
+    }
+
+    #[test]
+    fn changes_travel_and_lock_files_stay_home() {
+        let (base, ann, ben) = team("travel");
+        std::fs::write(ann.join("arm.sc"), b"one").unwrap();
+        std::fs::write(ann.join(".~arm.sc.lock"), b"lock").unwrap();
+        std::fs::write(ann.join("arm.sc.bak"), b"old").unwrap();
+        assert!(sync(&ann, Some("add arm")).unwrap().shared);
+        let got = sync(&ben, None).unwrap();
+        assert_eq!(got.updated, ["arm.sc"]);
+        assert!(!got.shared);
+        assert!(!ben.join(".~arm.sc.lock").exists() && !ben.join("arm.sc.bak").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn two_changes_to_one_design_keep_both() {
+        let (base, ann, ben) = team("both");
+        std::fs::write(ann.join("arm.sc"), b"one").unwrap();
+        sync(&ann, Some("add arm")).unwrap();
+        sync(&ben, None).unwrap();
+        std::fs::write(ann.join("arm.sc"), b"ann's").unwrap();
+        sync(&ann, Some("ann")).unwrap();
+        std::fs::write(ben.join("arm.sc"), b"ben's").unwrap();
+        let got = sync(&ben, Some("ben")).unwrap();
+        assert!(got.shared);
+        assert_eq!(got.copies.len(), 1);
+        assert_eq!(std::fs::read(ben.join("arm.sc")).unwrap(), b"ann's");
+        assert_eq!(std::fs::read(ben.join(&got.copies[0])).unwrap(), b"ben's");
+        assert_eq!(sync(&ann, None).unwrap().updated, got.copies);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn getting_the_latest_never_writes_over_unshared_work() {
+        let (base, ann, ben) = team("unshared");
+        std::fs::write(ann.join("arm.sc"), b"one").unwrap();
+        sync(&ann, Some("add arm")).unwrap();
+        sync(&ben, None).unwrap();
+        std::fs::write(ann.join("arm.sc"), b"two").unwrap();
+        sync(&ann, Some("change arm")).unwrap();
+        std::fs::write(ben.join("arm.sc"), b"mine").unwrap();
+        assert!(sync(&ben, None).is_err());
+        assert_eq!(std::fs::read(ben.join("arm.sc")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_copy_name_keeps_the_folder_and_extension() {
+        let root = Path::new("/nonexistent");
+        assert_eq!(copy_name(root, "parts/arm.sc", "ann"), "parts/arm (ann's copy).sc");
+        assert_eq!(copy_name(root, "README", "ann"), "README (ann's copy)");
+    }
+}
