@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Files the app writes beside a design that must never be shared: open-design lock files,
-/// backups and the temporary files of a save.
-const NEVER_SHARED: [&str; 3] = [".~*.lock", "*.bak", ".*.tmp"];
+/// backups, the temporary files of a save, and the copies of earlier versions that
+/// [`old_version`] makes to look at.
+const NEVER_SHARED: [&str; 4] = [".~*.lock", "*.bak", ".*.tmp", "* (version [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*)*"];
 
 /// What a sync changed, as paths relative to the shared folder.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -167,7 +168,7 @@ pub fn sync(root: &Path, message: Option<&str>) -> Result<Outcome, String> {
         tries += 1;
         git(Some(root), &["fetch", "-q", "origin"])?;
         if git(Some(root), &["rev-parse", "-q", "--verify", &theirs]).is_ok() {
-            merge(root, &theirs, &mut outcome)?;
+            merge(root, &theirs, None, Keep::Incoming(&user()), &mut outcome)?;
         }
         // An empty shared repository with nothing here either has nothing to send.
         if message.is_none() || git(Some(root), &["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
@@ -184,15 +185,28 @@ pub fn sync(root: &Path, message: Option<&str>) -> Result<Outcome, String> {
     }
 }
 
+/// Which side of a merge keeps a file's name; the other side's version is saved as a copy.
+#[derive(Clone, Copy)]
+pub enum Keep<'a> {
+    /// The version being brought in, with the copy of the one here named after `0`.
+    Incoming(&'a str),
+    /// The version here, with the copy of the incoming one named after `0`.
+    Here(&'a str),
+}
+
 /// Merge `theirs` into the checked-out branch, keeping both versions of a file changed twice.
-fn merge(root: &Path, theirs: &str, outcome: &mut Outcome) -> Result<(), String> {
+fn merge(root: &Path, theirs: &str, message: Option<&str>, keep: Keep<'_>, outcome: &mut Outcome) -> Result<(), String> {
     let before = git(Some(root), &["rev-parse", "-q", "--verify", "HEAD"]).ok();
-    let merged = committing(root, &["merge", "-q", "--no-edit", theirs]);
+    let said: Vec<&str> = match message {
+        Some(message) => vec!["merge", "-q", "-m", message, theirs],
+        None => vec!["merge", "-q", "--no-edit", theirs],
+    };
+    let merged = committing(root, &said);
     if let Err(error) = merged {
         if git(Some(root), &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_err() {
             return Err(error);
         }
-        if let Err(e) = keep_both(root, outcome).and_then(|()| committing(root, &["commit", "-q", "--no-edit"]).map(drop)) {
+        if let Err(e) = keep_both(root, keep, outcome).and_then(|()| committing(root, &["commit", "-q", "--no-edit"]).map(drop)) {
             let _ = git(Some(root), &["merge", "--abort"]);
             return Err(e);
         }
@@ -209,9 +223,13 @@ fn merge(root: &Path, theirs: &str, outcome: &mut Outcome) -> Result<(), String>
     Ok(())
 }
 
-/// Settle every conflict: the team's version keeps the name, ours is kept as a copy. A file one
-/// side deleted and the other changed is kept.
-fn keep_both(root: &Path, outcome: &mut Outcome) -> Result<(), String> {
+/// Settle every conflict: one side's version keeps the name, the other is kept as a copy. A file
+/// one side deleted and the other changed is kept.
+fn keep_both(root: &Path, keep: Keep<'_>, outcome: &mut Outcome) -> Result<(), String> {
+    let (kept, copied, who) = match keep {
+        Keep::Incoming(who) => ("--theirs", "--ours", who),
+        Keep::Here(who) => ("--ours", "--theirs", who),
+    };
     for name in names(&git(Some(root), &["diff", "--name-only", "-z", "--diff-filter=U"])?) {
         // A file name must not be read as a pattern.
         let spec = format!(":(literal){name}");
@@ -219,10 +237,10 @@ fn keep_both(root: &Path, outcome: &mut Outcome) -> Result<(), String> {
         let has = |stage: &str| names(&stages).iter().any(|l| l.split('\t').next().is_some_and(|m| m.ends_with(stage)));
         match (has(" 2"), has(" 3")) {
             (true, true) => {
-                git(Some(root), &["checkout", "--ours", "--", &spec])?;
-                let copy = copy_name(root, &name, &user());
+                git(Some(root), &["checkout", copied, "--", &spec])?;
+                let copy = copy_name(root, &name, who);
                 std::fs::copy(root.join(&name), root.join(&copy)).map_err(|e| e.to_string())?;
-                git(Some(root), &["checkout", "--theirs", "--", &spec])?;
+                git(Some(root), &["checkout", kept, "--", &spec])?;
                 git(Some(root), &["add", "--", &spec, &format!(":(literal){copy}")])?;
                 outcome.copies.push(copy);
                 outcome.updated.push(name);
@@ -242,18 +260,163 @@ fn keep_both(root: &Path, outcome: &mut Outcome) -> Result<(), String> {
     Ok(())
 }
 
+/// The address the folder was copied from.
+pub fn remote(root: &Path, name: &str) -> Option<String> {
+    let url = git(Some(root), &["remote", "get-url", name]).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// The checked-out branch.
+pub fn branch(root: &Path) -> Result<String, String> {
+    let branch = git(Some(root), &["symbolic-ref", "--short", "HEAD"]).map_err(|_| "no branch is checked out".to_owned())?;
+    Ok(branch.trim().to_owned())
+}
+
+/// Files changed on this computer and not yet sent, relative to the shared folder.
+pub fn unsent(root: &Path) -> Result<Vec<String>, String> {
+    let theirs = format!("refs/remotes/origin/{}", branch(root)?);
+    let mut all = names(&git(Some(root), &["ls-files", "-z", "--others", "--exclude-standard"])?);
+    if git(Some(root), &["rev-parse", "-q", "--verify", "HEAD"]).is_ok() {
+        all.extend(names(&git(Some(root), &["diff", "--name-only", "-z", "HEAD"])?));
+    }
+    if git(Some(root), &["rev-parse", "-q", "--verify", &theirs]).is_ok() {
+        all.extend(names(&git(Some(root), &["diff", "--name-only", "-z", &format!("{theirs}...HEAD")])?));
+    }
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
+/// Write the version of `file` saved as `sha` to a new file beside it, and return that file.
+pub fn old_version(root: &Path, sha: &str, file: &str) -> Result<PathBuf, String> {
+    if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("that version has no name".to_owned());
+    }
+    git(Some(root), &["fetch", "-q", "origin"])?;
+    keep_out(root)?;
+    let out = command(Some(root), &["cat-file", "blob", &format!("{sha}:{file}")]).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    let short = sha.get(..7).unwrap_or(sha);
+    let copy = root.join(labelled_name(root, file, &format!("version {short}")));
+    std::fs::write(&copy, out.stdout).map_err(|e| e.to_string())?;
+    Ok(copy)
+}
+
+/// Note in a folder copied from a fork where the main project is, which is where check-outs live.
+pub fn set_main(root: &Path, address: &str) -> Result<(), String> {
+    let set = if remote(root, "upstream").is_some() { "set-url" } else { "add" };
+    git(Some(root), &["remote", set, "upstream", "--", address]).map(drop)
+}
+
+/// For a folder copied from a fork: bring in the main project's changes and send them to the fork.
+/// The main project's version of a file changed in both keeps the name.
+pub fn from_main(root: &Path, address: &str) -> Result<Outcome, String> {
+    set_main(root, address)?;
+    git(Some(root), &["fetch", "-q", "upstream"])?;
+    let branch = branch(root)?;
+    let theirs = format!("refs/remotes/upstream/{branch}");
+    let mut outcome = Outcome::default();
+    if !unsent(root)?.is_empty() {
+        // Bring the fork itself up to date first, so that unshared work is not merged over.
+        return Err("share your changes first".to_owned());
+    }
+    if git(Some(root), &["rev-parse", "-q", "--verify", &theirs]).is_ok() {
+        merge(root, &theirs, Some("Get the main project's changes"), Keep::Incoming(&user()), &mut outcome)?;
+        git(Some(root), &["push", "-q", "-u", "origin", &branch])?;
+    }
+    Ok(outcome)
+}
+
+/// Take a fork's offered changes (`number`) into the project at `address` when the server cannot,
+/// in a temporary copy, so that no one's folder is touched. Returns the merge's name.
+pub fn merge_offer(address: &str, number: u64, message: &str, keep: Keep<'_>) -> Result<(Outcome, String), String> {
+    let temp = std::env::temp_dir().join(format!("windcad-review-{}-{number}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+    let merged = (|| {
+        let root = connect(address, &temp)?;
+        let branch = branch(&root)?;
+        git(Some(&root), &["fetch", "-q", "origin", &format!("refs/pull/{number}/head")])?;
+        let mut outcome = Outcome::default();
+        merge(&root, "FETCH_HEAD", Some(message), keep, &mut outcome)?;
+        git(Some(&root), &["push", "-q", "origin", &branch])?;
+        outcome.shared = true;
+        let sha = git(Some(&root), &["rev-parse", "HEAD"])?;
+        Ok((outcome, sha.trim().to_owned()))
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    merged
+}
+
+/// Talk to the credential helper (on Windows, Git Credential Manager), so that the password lives
+/// where Git itself looks for it and is never kept by this program.
+fn credential(action: &str, address: &str, user: &str, secret: &str, ask: bool) -> Result<String, String> {
+    use std::io::Write;
+    let (protocol, rest) = address.split_once("://").ok_or("that is not a web address")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut input = format!("protocol={protocol}\nhost={}\n", authority.rsplit('@').next().unwrap_or(authority));
+    if !path.is_empty() {
+        input.push_str(&format!("path={path}\n"));
+    }
+    for (key, value) in [("username", user), ("password", secret)] {
+        if value.contains(['\n', '\r', '\0']) {
+            return Err("a user name or password cannot hold a line break".to_owned());
+        }
+        if !value.is_empty() {
+            input.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    input.push('\n');
+    let mut run = command(None, &["credential", action]);
+    run.env_remove("GIT_ASKPASS").env_remove("SSH_ASKPASS");
+    if !ask {
+        run.env("GCM_INTERACTIVE", "never");
+    }
+    let mut child = run.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The stored sign-in for `address`: user name and password or token. With `ask`, the helper may
+/// show its own sign-in window.
+pub fn stored_sign_in(address: &str, user: &str, ask: bool) -> Option<(String, String)> {
+    let said = credential("fill", address, user, "", ask).ok()?;
+    let value = |key: &str| said.lines().find_map(|l| l.strip_prefix(key)).map(str::to_owned);
+    Some((value("username=")?, value("password=")?))
+}
+
+/// Keep a sign-in that worked, or (`keep` false) forget one the server refused.
+pub fn remember_sign_in(address: &str, user: &str, secret: &str, keep: bool) {
+    // Without a helper there is nothing to keep it in, and nothing to do about that here.
+    let _ = credential(if keep { "approve" } else { "reject" }, address, user, secret, false);
+}
+
 /// A free name beside `name` for `who`'s copy: `parts/arm.sc` → `parts/arm (who's copy).sc`.
 fn copy_name(root: &Path, name: &str, who: &str) -> String {
+    labelled_name(root, name, &format!("{who}'s copy"))
+}
+
+/// A free name beside `name` with `label` in brackets.
+fn labelled_name(root: &Path, name: &str, label: &str) -> String {
     let (folder, file) = name.rsplit_once('/').map_or(("", name), |(d, f)| (d, f));
     let (stem, ext) = match file.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
         _ => (file, String::new()),
     };
     let folder = if folder.is_empty() { String::new() } else { format!("{folder}/") };
-    let mut copy = format!("{folder}{stem} ({who}'s copy){ext}");
+    let mut copy = format!("{folder}{stem} ({label}){ext}");
     let mut number = 2_u32;
     while root.join(&copy).exists() {
-        copy = format!("{folder}{stem} ({who}'s copy {number}){ext}");
+        copy = format!("{folder}{stem} ({label} {number}){ext}");
         number = number.saturating_add(1);
     }
     copy

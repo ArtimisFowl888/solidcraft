@@ -1405,6 +1405,13 @@ enum Section {
     Start,
     Recovery,
     Export,
+    Team,
+}
+
+/// Show the File view's Team page.
+pub(crate) fn open_team(app: &mut SolveApp) {
+    app.home.open = true;
+    app.home.section = Section::Team;
 }
 
 enum FileAction {
@@ -1474,6 +1481,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.import_options.is_none()
         // The recovery banner's Discard all asks on this page too: Escape cancels that question.
         && !app.recovery_discard_all
+        // The Team dialogs take their own Escape.
+        && app.team.dialog.is_none()
+        && !app.team.page.asking()
         && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         app.home.open = false;
@@ -1523,6 +1533,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             want(&mut app.home, path);
         }
     }
+    // The Team page edits its own state while the page borrows the app for its rail.
+    let mut team = (app.home.section == Section::Team).then(|| crate::team_page::take(app));
+    let mut team_clicked = crate::team_page::Clicked::default();
     let page = start_page::Page {
         id: "home",
         name: tr!(app, "ui.start_page").into(),
@@ -1540,12 +1553,14 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             Section::Start => app.tr_label("Start").into(),
             Section::Recovery => app.tr_label("Recover").into(),
             Section::Export => tr!(app, "home.export").into(),
+            Section::Team => tr!(app, "team.menu").into(),
         },
         hint: app
             .tr_by_id(match app.home.section {
                 Section::Start => "home.start_hint",
                 Section::Recovery => "home.recovery_hint",
                 Section::Export => "home.export_hint",
+                Section::Team => "team_page.hint",
             })
             .into(),
         error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| {
@@ -1562,9 +1577,21 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             Section::Start => start_page::Body::Start(Box::new(start_body(app))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
             Section::Export => start_page::Body::Tiles(export_tiles(app)),
+            Section::Team => {
+                let (state, clicked) = (team.as_mut(), &mut team_clicked);
+                start_page::Body::Custom(Box::new(move |ui: &mut egui::Ui| {
+                    if let Some(state) = state {
+                        crate::team_page::body(ui, state, clicked);
+                    }
+                }))
+            }
         },
     };
-    if let Some(action) = start_page::show(ui, page) {
+    let action = start_page::show(ui, page);
+    if let Some(state) = team {
+        crate::team_page::give_back(app, state, team_clicked);
+    }
+    if let Some(action) = action {
         dispatch(app, ui.ctx(), action);
     }
     // The first start usually opens on Home: the usage statistics notice shows here as in the view.
@@ -1602,6 +1629,16 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     ];
     let mut rail = Vec::with_capacity(nav.len() + 2 + crate::links::LINKS.len() + 1);
     for (index, (id, label, shortcut, section, enabled, chosen)) in nav.into_iter().enumerate() {
+        if index == 4 && crate::team_page::available() {
+            rail.push(start_page::RailItem::Entry(start_page::RailEntry {
+                id: "home:team".into(),
+                label: tr!(app, "team.menu").into(),
+                shortcut: String::new().into(),
+                selected: app.home.section == Section::Team,
+                enabled: !busy,
+                chosen: FileAction::Section(Section::Team),
+            }));
+        }
         if index == 4 || index == 8 {
             rail.push(start_page::RailItem::Separator);
         }
