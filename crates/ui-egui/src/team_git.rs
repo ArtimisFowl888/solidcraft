@@ -100,12 +100,20 @@ pub fn connect(address: &str, parent: &Path) -> Result<PathBuf, String> {
     Ok(into)
 }
 
-/// List [`NEVER_SHARED`] in the repository's own exclude file, which is not itself shared.
+/// Set the folder up, in the repository's own files, which are not themselves shared: leave out
+/// [`NEVER_SHARED`], and never let Git combine two versions of a file. Git would otherwise merge the
+/// lines of a text design (STEP, DXF, OBJ, JSON) into one that neither person made.
 fn keep_out(root: &Path) -> Result<(), String> {
-    let path = git(Some(root), &["rev-parse", "--git-path", "info/exclude"])?;
+    add_lines(root, "info/exclude", &NEVER_SHARED)?;
+    add_lines(root, "info/attributes", &["* -merge"])
+}
+
+/// Add to the repository's `file` the `lines` it lacks.
+fn add_lines(root: &Path, file: &str, lines: &[&str]) -> Result<(), String> {
+    let path = git(Some(root), &["rev-parse", "--git-path", file])?;
     let path = root.join(path.trim());
     let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-    let missing: Vec<&str> = NEVER_SHARED.iter().copied().filter(|p| !text.lines().any(|l| l == *p)).collect();
+    let missing: Vec<&str> = lines.iter().copied().filter(|p| !text.lines().any(|l| l == *p)).collect();
     if missing.is_empty() {
         return Ok(());
     }
@@ -196,6 +204,7 @@ pub enum Keep<'a> {
 
 /// Merge `theirs` into the checked-out branch, keeping both versions of a file changed twice.
 fn merge(root: &Path, theirs: &str, message: Option<&str>, keep: Keep<'_>, outcome: &mut Outcome) -> Result<(), String> {
+    keep_out(root)?;
     let before = git(Some(root), &["rev-parse", "-q", "--verify", "HEAD"]).ok();
     let said: Vec<&str> = match message {
         Some(message) => vec!["merge", "-q", "-m", message, theirs],
@@ -330,25 +339,46 @@ pub fn from_main(root: &Path, address: &str) -> Result<Outcome, String> {
     Ok(outcome)
 }
 
-/// Take a fork's offered changes (`number`) into the project at `address` when the server cannot,
-/// in a temporary copy, so that no one's folder is touched. Returns the merge's name.
-pub fn merge_offer(address: &str, number: u64, message: &str, keep: Keep<'_>) -> Result<(Outcome, String), String> {
-    let temp = std::env::temp_dir().join(format!("windcad-review-{}-{number}", std::process::id()));
+/// Run `work` on a temporary copy of the project at `address` with offer `number` fetched as
+/// `FETCH_HEAD`, so that no one's folder is touched.
+fn with_offer<T>(address: &str, number: u64, work: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let copy = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = std::env::temp_dir().join(format!("windcad-review-{}-{number}-{copy}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
-    let merged = (|| {
-        let root = connect(address, &temp)?;
-        let branch = branch(&root)?;
+    let result = connect(address, &temp).and_then(|root| {
         git(Some(&root), &["fetch", "-q", "origin", &format!("refs/pull/{number}/head")])?;
-        let mut outcome = Outcome::default();
-        merge(&root, "FETCH_HEAD", Some(message), keep, &mut outcome)?;
-        git(Some(&root), &["push", "-q", "origin", &branch])?;
-        outcome.shared = true;
-        let sha = git(Some(&root), &["rev-parse", "HEAD"])?;
-        Ok((outcome, sha.trim().to_owned()))
-    })();
+        work(&root)
+    });
     let _ = std::fs::remove_dir_all(&temp);
-    merged
+    result
+}
+
+/// The files that both the project and offer `number` changed, each in its own way. The server must
+/// not merge those: it would combine the lines of a text file.
+pub fn both_changed(address: &str, number: u64) -> Result<Vec<String>, String> {
+    with_offer(address, number, |root| {
+        let base = git(Some(root), &["merge-base", "HEAD", "FETCH_HEAD"])?;
+        let since = |to: &str| git(Some(root), &["diff", "--name-only", "--no-renames", "-z", base.trim(), to]).map(|l| names(&l));
+        let (here, theirs) = (since("HEAD")?, since("FETCH_HEAD")?);
+        let differ = names(&git(Some(root), &["diff", "--name-only", "--no-renames", "-z", "HEAD", "FETCH_HEAD"])?);
+        Ok(here.into_iter().filter(|f| theirs.contains(f) && differ.contains(f)).collect())
+    })
+}
+
+/// Take a fork's offered changes (`number`) into the project at `address` when the server must not.
+/// Returns what changed and the merge's name.
+pub fn merge_offer(address: &str, number: u64, message: &str, keep: Keep<'_>) -> Result<(Outcome, String), String> {
+    with_offer(address, number, |root| {
+        let branch = branch(root)?;
+        let mut outcome = Outcome::default();
+        merge(root, "FETCH_HEAD", Some(message), keep, &mut outcome)?;
+        git(Some(root), &["push", "-q", "origin", &branch])?;
+        outcome.shared = true;
+        let sha = git(Some(root), &["rev-parse", "HEAD"])?;
+        Ok((outcome, sha.trim().to_owned()))
+    })
 }
 
 /// Talk to the credential helper (on Windows, Git Credential Manager), so that the password lives
@@ -469,6 +499,22 @@ mod tests {
         assert_eq!(std::fs::read(ben.join("arm.sc")).unwrap(), b"ann's");
         assert_eq!(std::fs::read(ben.join(&got.copies[0])).unwrap(), b"ben's");
         assert_eq!(sync(&ann, None).unwrap().updated, got.copies);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn text_designs_are_never_combined_line_by_line() {
+        let (base, ann, ben) = team("text");
+        std::fs::write(ann.join("arm.step"), b"one\ntwo\nthree\nfour\nfive\n").unwrap();
+        sync(&ann, Some("add arm")).unwrap();
+        sync(&ben, None).unwrap();
+        std::fs::write(ann.join("arm.step"), b"ONE\ntwo\nthree\nfour\nfive\n").unwrap();
+        sync(&ann, Some("ann")).unwrap();
+        std::fs::write(ben.join("arm.step"), b"one\ntwo\nthree\nfour\nFIVE\n").unwrap();
+        let got = sync(&ben, Some("ben")).unwrap();
+        assert_eq!(got.copies.len(), 1);
+        assert_eq!(std::fs::read(ben.join("arm.step")).unwrap(), b"ONE\ntwo\nthree\nfour\nfive\n");
+        assert_eq!(std::fs::read(ben.join(&got.copies[0])).unwrap(), b"one\ntwo\nthree\nfour\nFIVE\n");
         let _ = std::fs::remove_dir_all(base);
     }
 

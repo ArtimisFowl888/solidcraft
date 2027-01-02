@@ -66,7 +66,7 @@ pub(crate) struct State {
     folders: BTreeMap<String, PathBuf>,
     loaded: bool,
     /// An offer the server could not take, waiting for a choice of which version keeps the name.
-    conflict: Option<Review>,
+    conflict: Option<(Review, Vec<String>)>,
     /// Someone else's check-out that an admin asked to release.
     release: Option<Lock>,
     /// The open design last looked up for a check-out, and the answer still to come.
@@ -100,7 +100,7 @@ enum Done {
     Cloned(String, PathBuf, String),
     Versions(Option<String>, Vec<Version>),
     OpenCopy(PathBuf),
-    Conflict(Review),
+    Conflict(Review, Vec<String>),
 }
 
 enum Intent {
@@ -340,10 +340,12 @@ fn accept(app: &mut SolveApp, review: Review, keep_fork: Option<bool>) {
         let accepted = tr!("team_page.accepted", author = &review.author);
         match keep_fork {
             None => {
-                if server.merge_review(&project, review.number)? {
+                let both = team_git::both_changed(&project.clone_url, review.number)?;
+                if both.is_empty() && server.merge_review(&project, review.number)? {
                     return Ok(Done::Changed(accepted));
                 }
-                Ok(Done::Conflict(review))
+                let both = if both.is_empty() { review.files.clone() } else { both };
+                Ok(Done::Conflict(review, both))
             }
             Some(keep_fork) => {
                 let keep = if keep_fork { team_git::Keep::Incoming("main project") } else { team_git::Keep::Here(review.author.as_str()) };
@@ -499,6 +501,8 @@ fn finished(app: &mut SolveApp, result: Result<Done, String>) {
         Done::SignedIn(server, repos) => {
             page.user.clone_from(&server.user);
             (page.server, page.repos, page.open) = (Some(server), repos, None);
+            // A design opened before signing in could not be looked up: do that now.
+            page.watched = None;
             if let Err(e) = save(page) {
                 page.message = Some((e, true));
             }
@@ -536,7 +540,7 @@ fn finished(app: &mut SolveApp, result: Result<Done, String>) {
             app.home.open = false;
             app.open_chosen_file(&file.display().to_string());
         }
-        Done::Conflict(review) => page.conflict = Some(review),
+        Done::Conflict(review, both) => page.conflict = Some((review, both)),
     }
 }
 
@@ -873,8 +877,8 @@ fn versions(ui: &mut egui::Ui, state: &State, copied: bool, idle: bool, clicked:
 
 fn reviews(ui: &mut egui::Ui, state: &State, idle: bool, clicked: &mut Clicked) {
     let detail = &state.detail;
-    if let Some(review) = &state.conflict {
-        note(ui, &tr!("team_page.conflict", author = &review.author, files = &review.files.join(", ")));
+    if let Some((review, both)) = &state.conflict {
+        note(ui, &tr!("team_page.conflict", author = &review.author, files = &both.join(", ")));
         ui.horizontal_wrapped(|ui| {
             if button(ui, tr!("team_page.keep_main"), idle) {
                 clicked.0 = Some(Intent::Keep(review.clone(), false));
