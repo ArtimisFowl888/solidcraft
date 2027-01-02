@@ -66,8 +66,37 @@ pub(crate) struct Review {
     pub files: Vec<String>,
 }
 
+/// Whether plain HTTP to `host` is private the whole way: this computer, or a Tailscale address,
+/// which Tailscale encrypts.
+fn private_host(host: &str) -> bool {
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        let [first, second, ..] = v4.octets();
+        return v4.is_loopback() || (first == 100 && (64..128).contains(&second));
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        return v6.is_loopback() || v6.segments().starts_with(&[0xfd7a, 0x115c, 0xa1e0]);
+    }
+    host == "localhost" || host.ends_with(".ts.net")
+}
+
+/// The host in `user@host:port`, without the rest.
+fn host_of(authority: &str) -> &str {
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    }
+}
+
+/// Whether `url` is plain HTTP to a private address, where a password may still be sent.
+pub(crate) fn private_http(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    let host = host_of(rest.split(['/', '?', '#']).next().unwrap_or_default());
+    scheme.eq_ignore_ascii_case("http") && private_host(&host.to_ascii_lowercase())
+}
+
 /// Check the server's address as typed, and put it in the one form used afterwards. Passwords only
-/// travel over HTTPS, except to this computer.
+/// travel over HTTPS, except to this computer and over Tailscale.
 pub(crate) fn server_address(typed: &str) -> Result<String, String> {
     let typed = typed.trim().trim_end_matches('/');
     if typed.is_empty() || typed.contains(char::is_whitespace) || typed.contains(['?', '#', '@', '\\']) {
@@ -76,13 +105,9 @@ pub(crate) fn server_address(typed: &str) -> Result<String, String> {
     let (scheme, rest) = typed.split_once("://").unwrap_or(("https", typed));
     let scheme = scheme.to_ascii_lowercase();
     let authority = rest.split('/').next().unwrap_or_default().to_ascii_lowercase();
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.split(':').next().unwrap_or_default(),
-    };
-    let local = matches!(host, "localhost" | "127.0.0.1" | "::1");
-    if host.is_empty() || !(scheme == "https" || (scheme == "http" && local)) {
-        return Err("the server address must start with https://".to_owned());
+    let host = host_of(&authority);
+    if host.is_empty() || !(scheme == "https" || (scheme == "http" && private_host(host))) {
+        return Err("the server address must start with https:// (http:// is accepted for a Tailscale address)".to_owned());
     }
     let path = rest.split_once('/').map_or_else(String::new, |(_, p)| format!("/{p}"));
     Ok(format!("{scheme}://{authority}{path}"))
@@ -230,6 +255,18 @@ impl Server {
         format!("/repos/{}/{}", part(&repo.owner), part(&repo.name))
     }
 
+    /// A project as the server describes it, reached at the address signed in to. A server set up
+    /// under another name (or `localhost`) would otherwise point Git and check-outs somewhere else.
+    fn here(&self, value: &Value) -> Repo {
+        let mut found = repo(value);
+        let mut next = Some(&mut found);
+        while let Some(project) = next {
+            project.clone_url = format!("{}/{}/{}.git", self.base, part(&project.owner), part(&project.name));
+            next = project.parent.as_deref_mut();
+        }
+        found
+    }
+
     /// The account's user name as the server writes it.
     pub fn me(&self) -> Result<String, String> {
         Ok(text(&self.get("/user")?, "login"))
@@ -241,7 +278,7 @@ impl Server {
         for page in 1..=10 {
             let body = self.get(&format!("/repos/search?limit=50&page={page}&sort=updated&order=desc"))?;
             let found = list(&body, "data");
-            all.extend(found.iter().map(repo));
+            all.extend(found.iter().map(|r| self.here(r)));
             if found.len() < 50 {
                 break;
             }
@@ -250,18 +287,18 @@ impl Server {
     }
 
     pub fn repo(&self, of: &Repo) -> Result<Repo, String> {
-        Ok(repo(&self.get(&Self::at(of))?))
+        Ok(self.here(&self.get(&Self::at(of))?))
     }
 
     /// Forks of a project that this account can see.
     pub fn forks(&self, of: &Repo) -> Result<Vec<Repo>, String> {
-        Ok(items(&self.get(&format!("{}/forks?limit=50", Self::at(of)))?).iter().map(repo).collect())
+        Ok(items(&self.get(&format!("{}/forks?limit=50", Self::at(of)))?).iter().map(|r| self.here(r)).collect())
     }
 
     /// Make this account's own copy of a project on the server.
     pub fn fork(&self, of: &Repo) -> Result<Repo, String> {
         match self.api("POST", &format!("{}/forks", Self::at(of)), Some(&json!({})))? {
-            (200..=202, body) => Ok(repo(&body)),
+            (200..=202, body) => Ok(self.here(&body)),
             (status, body) => Err(refusal(status, &body)),
         }
     }
@@ -421,9 +458,28 @@ mod tests {
         assert_eq!(server_address(" git.example.com/ ").unwrap(), "https://git.example.com");
         assert_eq!(server_address("HTTPS://Git.Example.com/Code").unwrap(), "https://git.example.com/Code");
         assert_eq!(server_address("http://127.0.0.1:3000").unwrap(), "http://127.0.0.1:3000");
+        // Tailscale encrypts what goes to its own addresses and names.
+        for tailnet in ["http://100.101.102.103:3000", "http://[fd7a:115c:a1e0::1]:3000", "http://gitbox.tail1234.ts.net"] {
+            assert_eq!(server_address(tailnet).unwrap(), tailnet);
+        }
+        assert!(private_http("http://ann@100.64.0.1/a/b.git"));
+        for public in ["https://100.101.102.103", "http://100.128.0.1", "http://192.168.1.5", "http://100.101.102.103.evil.example"] {
+            assert!(!private_http(public), "{public}");
+        }
         for bad in ["", "http://git.example.com", "ssh://git.example.com", "https://me@evil.example", "https://a b"] {
             assert!(server_address(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn projects_are_reached_at_the_signed_in_address() {
+        let send: Transport = Arc::new(|_, _, _, _| Ok((200, Vec::new())));
+        let server = Server::new("http://100.64.0.1:3000".to_owned(), "ann".to_owned(), String::new(), send);
+        let told = json!({"name": "cad", "owner": {"login": "team"}, "clone_url": "http://localhost:3000/team/cad.git",
+            "parent": {"name": "cad", "owner": {"login": "main"}, "clone_url": "https://git.example.com/main/cad.git"}});
+        let found = server.here(&told);
+        assert_eq!(found.clone_url, "http://100.64.0.1:3000/team/cad.git");
+        assert_eq!(found.parent.unwrap().clone_url, "http://100.64.0.1:3000/main/cad.git");
     }
 
     #[test]

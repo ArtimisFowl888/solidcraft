@@ -7,6 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::team_server::private_http;
+
 /// Files the app writes beside a design that must never be shared: open-design lock files,
 /// backups, the temporary files of a save, and the copies of earlier versions that
 /// [`old_version`] makes to look at.
@@ -45,6 +47,9 @@ fn command(dir: Option<&Path>, args: &[&str]) -> Command {
         // `ext::` and other remote helpers run programs; a typed address must not.
         .env("GIT_ALLOW_PROTOCOL", "https:http:ssh:file")
         .stdin(Stdio::null());
+    if private_network(dir, args) {
+        command.env(PLAIN_HTTP_SIGN_IN, "true");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -52,6 +57,16 @@ fn command(dir: Option<&Path>, args: &[&str]) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// Git Credential Manager keeps passwords off plain HTTP unless this says otherwise.
+const PLAIN_HTTP_SIGN_IN: &str = "GCM_ALLOW_UNSAFE_REMOTES";
+
+/// Whether this run talks plain HTTP to a private address (Tailscale, or this computer): one named
+/// in `args`, or one of the folder's remotes.
+fn private_network(dir: Option<&Path>, args: &[&str]) -> bool {
+    let remotes = |dir: &Path| std::fs::read_to_string(dir.join(".git").join("config")).unwrap_or_default();
+    args.iter().any(|a| private_http(a)) || dir.is_some_and(|d| remotes(d).lines().any(|l| l.trim().strip_prefix("url = ").is_some_and(private_http)))
 }
 
 /// Run git and return what it printed, or what it said went wrong.
@@ -405,6 +420,9 @@ fn credential(action: &str, address: &str, user: &str, secret: &str, ask: bool) 
     if !ask {
         run.env("GCM_INTERACTIVE", "never");
     }
+    if private_http(address) {
+        run.env(PLAIN_HTTP_SIGN_IN, "true");
+    }
     let mut child = run.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(input.as_bytes()).map_err(|e| e.to_string())?;
@@ -529,6 +547,18 @@ mod tests {
         std::fs::write(ben.join("arm.sc"), b"mine").unwrap();
         assert!(sync(&ben, None).is_err());
         assert_eq!(std::fs::read(ben.join("arm.sc")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn sign_in_over_plain_http_only_on_a_private_network() {
+        let allowed = |dir: Option<&Path>, args: &[&str]| command(dir, args).get_envs().any(|(k, _)| k == PLAIN_HTTP_SIGN_IN);
+        assert!(allowed(None, &["clone", "--", "http://100.101.102.103:3000/a/b.git", "b"]));
+        assert!(!allowed(None, &["clone", "--", "http://git.example.com/a/b.git", "b"]));
+        let (base, ann, _) = team("private");
+        assert!(!allowed(Some(&ann), &["fetch", "origin"]));
+        git(Some(&ann), &["remote", "set-url", "origin", "http://100.101.102.103:3000/a/b.git"]).unwrap();
+        assert!(allowed(Some(&ann), &["fetch", "origin"]));
         let _ = std::fs::remove_dir_all(base);
     }
 
