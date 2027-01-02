@@ -1532,7 +1532,11 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         download_design: None,
         easyprint_upload: Some(std::sync::Arc::new(easyprint_upload)),
         browser_files: None,
-        agent_http: Some(std::sync::Arc::new(agent_http)),
+        agent_http: Some({
+            // The File view's Team page talks to the team's Git server the same way.
+            solidcraft_ui_egui::set_team_http(std::sync::Arc::new(agent_http));
+            std::sync::Arc::new(agent_http)
+        }),
         agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
@@ -1608,8 +1612,8 @@ fn agent_http_response(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest)
         .max_redirects(0)
         .build()
         .into();
-    if r.method == "POST" {
-        let mut req = agent.post(&r.url);
+    if r.method == "POST" || r.method == "PATCH" {
+        let mut req = if r.method == "POST" { agent.post(&r.url) } else { agent.patch(&r.url) };
         for (k, v) in &r.headers {
             req = req.header(k, v);
         }

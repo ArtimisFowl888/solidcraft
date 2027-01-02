@@ -72,6 +72,8 @@ pub enum Body<'a, A> {
     Start(Box<Start<'a, A>>),
     Tiles(Tiles<'a, A>),
     Reviews(Reviews<'a, A>),
+    /// A section the host draws itself, below the title, in the page's scroll area.
+    Custom(Box<dyn FnOnce(&mut egui::Ui) + 'a>),
 }
 
 /// The start section: an optional recovery banner, the action tiles, the recent files and the
@@ -271,6 +273,7 @@ fn content<A>(ui: &mut egui::Ui, id: &str, heading: (&str, &str, Option<PageErro
                 Some(Body::Start(start)) => start_content(ui, id, *start, chosen),
                 Some(Body::Tiles(tiles)) => tile_grid(ui, tiles, chosen),
                 Some(Body::Reviews(reviews)) => review_list(ui, id, reviews, chosen),
+                Some(Body::Custom(add)) => add(ui),
                 None => {}
             }
         });

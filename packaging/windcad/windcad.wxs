@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  WindCAD MSI (WiX Toolset v5), built by build.ps1. Installs for the current user only, into
+  %LocalAppData%\Programs\WindCAD, so no administrator is needed: the app, its own Git in the git
+  folder, the licences, a Start menu entry and the design file types.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <!-- Never change the UpgradeCode: it is what lets a newer MSI replace an installed WindCAD. It is
+       not SolidCraft's, so the two install side by side. -->
+  <Package Name="WindCAD" Manufacturer="WindCAD, based on SolidCraft" Version="$(var.Version)"
+      UpgradeCode="520DCA47-F107-4AC0-ABD0-D6B5F9B7C9EC" Scope="perUser" Compressed="yes" Language="1033">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of WindCAD is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="WindCadIcon.exe" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="WindCadIcon.exe" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="UserProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="WindCAD" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="WindCAD">
+      <ComponentGroupRef Id="WindCadFiles" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="WindCadFiles" Directory="INSTALLFOLDER">
+      <Component Id="WindCadApp" Guid="DD1236A1-3B3C-48A0-B969-B6CA2CAEA7E3">
+        <File Id="App" Source="$(var.AppDir)\solidcraft.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="WindCAD" Description="WindCAD parametric 3D CAD"
+              WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+        </File>
+        <RegistryValue Root="HKCU" Key="Software\Classes\WindCAD.Design" Value="WindCAD design" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\WindCAD.Design\DefaultIcon" Value="&quot;[#App]&quot;,0" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\WindCAD.Design\shell\open\command" Value="&quot;[#App]&quot; &quot;%1&quot;" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.sc" Value="WindCAD.Design" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.scprt" Value="WindCAD.Design" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.scasm" Value="WindCAD.Design" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.scdwg" Value="WindCAD.Design" Type="string" />
+        <RegistryValue Root="HKCU" Key="Software\Classes\.scdwgt" Value="WindCAD.Design" Type="string" />
+      </Component>
+      <!-- Everything else in the app folder, Git included. -->
+      <Files Include="$(var.AppDir)\**">
+        <Exclude Files="$(var.AppDir)\solidcraft.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>
